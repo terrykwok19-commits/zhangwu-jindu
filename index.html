@@ -96,6 +96,11 @@
     border:none;background:none;padding:2px 6px;border-radius:8px;opacity:0;transition:all .2s}
   tbody tr:hover .delx{opacity:1}
   .delx:hover{color:var(--err);background:rgba(220,38,38,0.1)}
+  .rowhandle{cursor:grab;color:var(--txt3);font-size:11px;letter-spacing:-2px;opacity:0;transition:opacity .2s;flex:none;user-select:none;padding-right:2px}
+  tbody tr:hover .rowhandle{opacity:.7}
+  .rowhandle:active{cursor:grabbing}
+  tbody tr.row-dragging{opacity:.35;background:var(--done-bg)}
+  tbody tr.row-drag-over td{box-shadow:inset 0 2px 0 var(--accent)}
   .cell{height:44px;width:100%;display:flex;align-items:center;justify-content:center;
     cursor:pointer;user-select:none;font-size:18px;color:var(--txt3);transition:all .15s}
   .cell:hover{background:#f4f3ec}
@@ -207,7 +212,7 @@
     <span><i class="lg-pending">$</i>申报待付款</span>
     <span><i class="lg-todo">□</i>待办</span>
     <span><i class="lg-na">—</i>不用处理</span>
-    <span style="margin-left:auto;color:var(--txt3)">提示：点击单元格循环切换状态（□→✓→$→—）；顶部可切换/新建/删除月份，勾选按月份独立保存；悬停公司或步骤可删除；数据可导出/导入 Excel。</span>
+    <span style="margin-left:auto;color:var(--txt3)">提示：点击单元格循环切换状态（□→✓→$→—）；每个月份的状态完全独立，新建月份从全空白开始；按住公司名前的 ⋮⋮ 上下拖动可调整公司顺序；顶部可切换/新建/删除月份；悬停公司或步骤可删除；数据可导出/导入 Excel。</span>
   </div>
 </div>
 
@@ -278,6 +283,59 @@ let store = load();
 let month = store.sel || store.months[0];
 let cfg = loadCfg();
 let dragStepIdx = null;
+let dragCompIdx = null;
+
+// 数据归一化 / 迁移：
+// 旧版把「不用处理(—)」存在公司级（na[公司] = [步骤]），导致新建月份自动继承上月状态。
+// 这里统一迁移为按月独立（na[月份][公司] = [步骤]）。
+// 迁移口径：把旧的公司级标记写入「迁移时已存在的所有月份」，历史月份外观不变、不丢信息；
+// 迁移之后新建的月份从全空白开始。
+function normalizeStore(s){
+  if(!s || typeof s !== "object") return s;
+  if(!s.companies) s.companies = [];
+  if(!s.steps) s.steps = [];
+  if(!Array.isArray(s.months) || !s.months.length) s.months = [currentMonthKey()];
+  s.months = s.months.filter((v,i)=>v && s.months.indexOf(v)===i).sort();
+  if(!s.done) s.done = {};
+  if(!s.pending) s.pending = {};
+
+  const na = (s.na && typeof s.na === "object") ? s.na : {};
+  const keys = Object.keys(na);
+  const legacy = keys.some(k=>Array.isArray(na[k])) || keys.some(k=>!/^\d{4}-(0[1-9]|1[0-2])$/.test(k));
+  if(legacy){
+    // 只保留仍存在于列表中的公司与步骤
+    const clean = {};
+    keys.forEach(c=>{
+      if(!Array.isArray(na[c])) return;
+      if(s.companies.indexOf(c) < 0) return;
+      const list = na[c].filter(x=>s.steps.indexOf(x)>=0);
+      if(list.length) clean[c] = list;
+    });
+    const next = {};
+    s.months.forEach(m=>{ next[m] = JSON.parse(JSON.stringify(clean)); });
+    s.na = next;
+  }else{
+    const next = {};
+    keys.forEach(m=>{
+      if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) return;
+      const src = na[m] || {};
+      const one = {};
+      Object.keys(src).forEach(c=>{
+        if(!Array.isArray(src[c])) return;
+        if(s.companies.indexOf(c) < 0) return;
+        const list = src[c].filter(x=>s.steps.indexOf(x)>=0);
+        if(list.length) one[c] = list;
+      });
+      next[m] = one;
+    });
+    // 缺失的月份补空对象（= 该月全部空白）
+    s.months.forEach(m=>{ if(!next[m]) next[m] = {}; });
+    s.na = next;
+  }
+
+  if(!s.sel || s.months.indexOf(s.sel) < 0) s.sel = s.months[0];
+  return s;
+}
 
 function load(){
   try{
@@ -285,22 +343,21 @@ function load(){
     if(raw){
       const d = JSON.parse(raw);
       if(d && d.companies && d.done){
-        if(!d.pending) d.pending = {};
-        return d;
+        return normalizeStore(d);
       }
     }
   }catch(e){}
   const mk = currentMonthKey();
-  return {
+  return normalizeStore({
     companies: COMPANIES.slice(),
     steps: STEPS.slice(),
-    na: JSON.parse(JSON.stringify(NA)),
+    na: {},
     pending: {},
     months: [mk],
     sel: mk,
     updatedAt: 0,
     done: {}
-  };
+  });
 }
 function persistRaw(){
   try{ localStorage.setItem(STORE_KEY, JSON.stringify(store)); }catch(e){}
@@ -340,14 +397,22 @@ function shiftMonth(key, delta){
 }
 function ensureMonth(key){
   if(!store.months.includes(key)){ store.months.push(key); store.months.sort(); }
+  // 每个月的数据完全独立：新增月份时只建空桶，绝不复制其他月份的勾选 / 不用处理标记
+  if(!store.done[key]) store.done[key] = {};
+  if(!store.pending[key]) store.pending[key] = {};
+  if(!store.na[key]) store.na[key] = {};
 }
 function monthLabel(key){ const [y,m]=key.split("-"); return y+"年"+Number(m)+"月"; }
 function monthShort(key){ const [,m]=key.split("-"); return Number(m)+"月"; }
 
-// ---- cell helpers ----
-function isNA(company, step){
-  const na = store.na[company];
-  return Array.isArray(na) && na.includes(step);
+// ---- cell helpers（状态一律按月独立：done / pending / na 都挂在 store.xxx[月份] 下）----
+function naList(m, company){
+  const mm = store.na && store.na[m];
+  const list = mm && mm[company];
+  return Array.isArray(list) ? list : [];
+}
+function isNA(m, company, step){
+  return naList(m, company).indexOf(step) >= 0;
 }
 function isPending(m, company, step){
   return !!(store.pending && store.pending[m] && store.pending[m][company] && store.pending[m][company][step]);
@@ -360,28 +425,35 @@ function setCellState(m, company, step, state){
   store.done[m][company] = store.done[m][company] || {};
   store.pending[m] = store.pending[m] || {};
   store.pending[m][company] = store.pending[m][company] || {};
-  store.na[company] = store.na[company] || [];
+  store.na[m] = store.na[m] || {};
+  const list = naList(m, company);
+  const without = list.filter(s=>s!==step);
   if(state === "done"){
     store.done[m][company][step] = true;
     delete store.pending[m][company][step];
-    store.na[company] = store.na[company].filter(s=>s!==step);
+    setNaList(m, company, without);
   }else if(state === "pending"){
     store.pending[m][company][step] = true;
     delete store.done[m][company][step];
-    store.na[company] = store.na[company].filter(s=>s!==step);
+    setNaList(m, company, without);
   }else if(state === "na"){
     delete store.done[m][company][step];
     delete store.pending[m][company][step];
-    if(!store.na[company].includes(step)) store.na[company].push(step);
+    setNaList(m, company, without.concat([step]));
   }else{
     delete store.done[m][company][step];
     delete store.pending[m][company][step];
-    store.na[company] = store.na[company].filter(s=>s!==step);
+    setNaList(m, company, without);
   }
   save();
 }
+function setNaList(m, company, list){
+  store.na[m] = store.na[m] || {};
+  if(list.length) store.na[m][company] = list;
+  else delete store.na[m][company];
+}
 function getCellState(m, company, step){
-  if(isNA(company, step)) return "na";
+  if(isNA(m, company, step)) return "na";
   if(isDone(m, company, step)) return "done";
   if(isPending(m, company, step)) return "pending";
   return "todo";
@@ -392,10 +464,10 @@ function cycleCellState(m, company, step){
   setCellState(m, company, step, cycle[cur]);
   return cycle[cur];
 }
-function activeSteps(company){ return store.steps.filter(s=>!isNA(company,s)).length; }
-function doneSteps(company, m){ return store.steps.filter(s=>!isNA(company,s) && isDone(m,company,s)).length; }
+function activeSteps(m, company){ return store.steps.filter(s=>!isNA(m,company,s)).length; }
+function doneSteps(company, m){ return store.steps.filter(s=>!isNA(m,company,s) && isDone(m,company,s)).length; }
 function monthPct(m){
-  let a=0,d=0; store.companies.forEach(c=>{ a+=activeSteps(c); d+=doneSteps(c,m); });
+  let a=0,d=0; store.companies.forEach(c=>{ a+=activeSteps(m,c); d+=doneSteps(c,m); });
   return a? Math.round(d/a*100):0;
 }
 
@@ -474,9 +546,7 @@ async function pullAndApply(quiet){
     const remoteTs = rd.updatedAt || 0;
     const localTs = store.updatedAt || 0;
     if(remoteTs > localTs){
-      store = rd;
-      if(!store.pending) store.pending = {};
-      if(!store.sel || !store.months.includes(store.sel)) store.sel = store.months[0];
+      store = normalizeStore(rd);
       month = store.sel;
       persistRaw();
       renderAll();
@@ -612,19 +682,56 @@ function renderGrid(){
   tr.appendChild(thp);
   head.appendChild(tr);
 
-  store.companies.forEach(company=>{
+  store.companies.forEach((company, cidx)=>{
     const r = document.createElement("tr");
+    r.dataset.idx = cidx;
     const tdC = document.createElement("td");
     tdC.className = "company";
     const cn = document.createElement("div");
     cn.className = "cname";
+    const handle = document.createElement("span");
+    handle.className = "rowhandle"; handle.textContent = "⋮⋮";
+    handle.title = "按住这里上下拖动，调整公司顺序";
+    handle.onmousedown = ()=>{ r.draggable = true; };
+    handle.onmouseup = ()=>{ setTimeout(()=>{ r.draggable = false; }, 0); };
     const span = document.createElement("span"); span.textContent = company;
     const del = document.createElement("button");
     del.className = "delx"; del.textContent = "✕"; del.title = "删除该公司";
     del.onclick = (e)=>{ e.stopPropagation(); removeCompany(company); };
-    cn.appendChild(span); cn.appendChild(del);
+    cn.appendChild(handle); cn.appendChild(span); cn.appendChild(del);
     tdC.appendChild(cn);
     r.appendChild(tdC);
+
+    r.ondragstart = (e)=>{
+      if(!r.draggable){ e.preventDefault(); return; }
+      dragCompIdx = cidx;
+      r.classList.add("row-dragging");
+      e.dataTransfer.effectAllowed = "move";
+      try{ e.dataTransfer.setData("text/plain", "company:"+cidx); }catch(_){}
+    };
+    r.ondragend = ()=>{
+      r.draggable = false;
+      r.classList.remove("row-dragging");
+      document.querySelectorAll("#tbody tr").forEach(t=>t.classList.remove("row-drag-over"));
+      dragCompIdx = null;
+    };
+    r.ondragover = (e)=>{
+      if(dragCompIdx === null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if(dragCompIdx !== cidx) r.classList.add("row-drag-over");
+    };
+    r.ondragleave = ()=>{ r.classList.remove("row-drag-over"); };
+    r.ondrop = (e)=>{
+      e.preventDefault();
+      r.classList.remove("row-drag-over");
+      if(dragCompIdx === null || dragCompIdx === cidx) return;
+      const moved = store.companies.splice(dragCompIdx, 1)[0];
+      store.companies.splice(cidx, 0, moved);
+      dragCompIdx = null; r.draggable = false;
+      save(); scheduleSync(); renderAll();
+      toast("公司顺序已更新");
+    };
 
     store.steps.forEach(step=>{
       const td = document.createElement("td");
@@ -646,7 +753,7 @@ function renderGrid(){
 
     const tdp = document.createElement("td");
     tdp.className = "progress-cell";
-    const active = activeSteps(company);
+    const active = activeSteps(month, company);
     const done = doneSteps(company, month);
     const pct = active? Math.round(done/active*100):0;
     tdp.innerHTML = '<div class="pbar"><i style="width:'+pct+'%"></i></div>'+
@@ -659,7 +766,7 @@ function renderGrid(){
 function computeSummary(){
   let totalActive=0, totalDone=0, compDone=0;
   store.companies.forEach(company=>{
-    const active = activeSteps(company);
+    const active = activeSteps(month, company);
     const done = doneSteps(company, month);
     totalActive += active; totalDone += done;
     if(active>0 && done===active) compDone++;
@@ -686,7 +793,7 @@ function renderAll(){ renderMonths(); renderGrid(); updateSummary(); }
 function removeCompany(company){
   if(!confirm("确定删除公司「"+company+"」？该公司在所有月份的勾选也会清除。")) return;
   store.companies = store.companies.filter(c=>c!==company);
-  if(store.na[company]) delete store.na[company];
+  for(const m in store.na) if(store.na[m] && store.na[m][company]) delete store.na[m][company];
   for(const m in store.done) if(store.done[m][company]) delete store.done[m][company];
   for(const m in store.pending) if(store.pending[m][company]) delete store.pending[m][company];
   save(); scheduleSync(); renderAll(); toast("已删除公司");
@@ -694,7 +801,7 @@ function removeCompany(company){
 function removeStep(step){
   if(!confirm("确定删除步骤「"+step+"」？该步骤在所有月份的勾选也会清除。")) return;
   store.steps = store.steps.filter(s=>s!==step);
-  for(const c in store.na) store.na[c] = store.na[c].filter(s=>s!==step);
+  for(const m in store.na) for(const c in store.na[m]) store.na[m][c] = store.na[m][c].filter(s=>s!==step);
   for(const m in store.done) for(const c in store.done[m]) delete store.done[m][c][step];
   for(const m in store.pending) for(const c in store.pending[m]) delete store.pending[m][c][step];
   save(); scheduleSync(); renderAll(); toast("已删除步骤");
@@ -718,6 +825,7 @@ document.getElementById("resetBtn").onclick = ()=>{
   if(!confirm("确定清空「"+monthLabel(month)+"」的全部勾选记录？")) return;
   store.done[month] = {};
   store.pending[month] = {};
+  store.na[month] = {};
   save(); scheduleSync(); renderAll(); toast("已重置 "+monthLabel(month));
 };
 document.getElementById("printBtn").onclick = ()=>window.print();
@@ -727,12 +835,14 @@ function removeMonth(key){
   if(!confirm("确定删除「"+monthLabel(key)+"」吗？该月份的全部勾选记录将被永久删除。")) return;
   delete store.done[key];
   delete store.pending[key];
+  delete store.na[key];
   store.months = store.months.filter(m=>m!==key);
   if(!store.months.length){
     const mk = currentMonthKey();
     store.months.push(mk);
     store.done[mk] = store.done[mk] || {};
     store.pending[mk] = store.pending[mk] || {};
+    store.na[mk] = store.na[mk] || {};
   }
   if(!store.months.includes(store.sel)) store.sel = store.months[0];
   month = store.sel;
@@ -845,11 +955,13 @@ function importXlsxArray(buf){
       }else if(PENDING_STATES.indexOf(st)>=0){
         pending[m]=pending[m]||{}; pending[m][c]=pending[m][c]||{}; pending[m][c][s]=true;
       }else if(NA_STATES.indexOf(st)>=0){
-        na[c]=na[c]||[]; if(na[c].indexOf(s)<0) na[c].push(s);
+        // 「不用处理」按月份独立保存
+        na[m]=na[m]||{}; na[m][c]=na[m][c]||[];
+        if(na[m][c].indexOf(s)<0) na[m][c].push(s);
       }
     }
   });
-  store = {companies, steps, na, pending, months, sel:months[0], updatedAt:Date.now(), done};
+  store = normalizeStore({companies, steps, na, pending, months, sel:months[0], updatedAt:Date.now(), done});
   month = store.sel;
   save(); scheduleSync(); renderAll(); toast("已导入 Excel 备份");
 }
@@ -865,8 +977,7 @@ document.getElementById("fileInput").onchange = (e)=>{
       try{
         const d = JSON.parse(r.result);
         if(d && d.companies && d.done){
-          store = d;
-          if(!store.sel || !store.months.includes(store.sel)) store.sel = store.months[0];
+          store = normalizeStore(d);
           month = store.sel;
           save(); scheduleSync(); renderAll(); toast("已导入备份");
         } else toast("文件格式不正确");
